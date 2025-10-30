@@ -1,0 +1,8 @@
+[
+  { "name": "Printing", "available": true },
+  { "name": "Photocopy", "available": true },
+  { "name": "Lamination", "available": true },
+  { "name": "Binding", "available": true },
+  { "name": "Scanning", "available": true },
+  { "name": "Typing", "available": true }
+]

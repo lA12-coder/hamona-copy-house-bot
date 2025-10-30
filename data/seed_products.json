@@ -1,0 +1,12 @@
+[
+  { "id": 1, "name": "Notebook A4", "price": 15.0, "stock": 50 },
+  { "id": 2, "name": "Pen Blue", "price": 5.0, "stock": 100 },
+  { "id": 3, "name": "Pencil HB", "price": 3.0, "stock": 150 },
+  { "id": 4, "name": "Eraser", "price": 2.0, "stock": 80 },
+  { "id": 5, "name": "Ruler 30cm", "price": 8.0, "stock": 30 },
+  { "id": 6, "name": "Calculator", "price": 25.0, "stock": 20 },
+  { "id": 7, "name": "Stapler", "price": 12.0, "stock": 25 },
+  { "id": 8, "name": "Staples Box", "price": 5.0, "stock": 40 },
+  { "id": 9, "name": "Paper A4 (500 sheets)", "price": 45.0, "stock": 15 },
+  { "id": 10, "name": "Marker Black", "price": 7.0, "stock": 35 }
+]
