@@ -1,4 +1,5 @@
 from __future__ import annotations
+import asyncio
 import textwrap
 import logging
 import os
@@ -8,6 +9,10 @@ from telegram import (
     InlineKeyboardButton,
     ReplyKeyboardRemove,
     InputMediaPhoto,
+    BotCommand,
+    BotCommandScopeChat,
+    BotCommandScopeAllPrivateChats,
+    MenuButtonCommands,
 )
 from telegram.ext import (
     ApplicationBuilder,
@@ -19,7 +24,7 @@ from telegram.ext import (
     filters,
 )
 from enum import Enum, auto
-from typing import List
+from typing import List, Optional
 from models.store_state import StoreState
 from models.service import Service
 from services.Notification import Notifier
@@ -60,6 +65,7 @@ class CopyHouseBot:
             .build()
         )
         self._register_handlers()
+        self._shutdown_event: Optional[asyncio.Event] = None
 
     async def _reply_text(self, update: Update, text: str, reply_markup=None):
         """Safely reply either to a message or edit a callback_query message."""
@@ -87,8 +93,47 @@ class CopyHouseBot:
         await self._initialize_products()
         await self._initialize_services()
 
+    async def _configure_command_menu(self) -> None:
+        commands = [
+            BotCommand("order", "Place a copy or printing order"),
+            BotCommand("products", "Browse available stationary"),
+            BotCommand("status", "Check store availability"),
+            BotCommand("help", "Learn how to use the bot"),
+        ]
+        try:
+            await self.app.bot.set_my_commands(commands)
+            await self.app.bot.set_my_commands(commands, scope=BotCommandScopeAllPrivateChats())
+            await self.app.bot.set_chat_menu_button(menu_button=MenuButtonCommands())
+        except Exception:
+            logging.exception("Failed to set default bot commands")
+
+        if not self.notifier.staff_ids:
+            return
+
+        staff_commands = commands + [
+            # BotCommand("set_open", "Mark the store as open"),
+            BotCommand("set_closed", "Mark the store as closed"),
+            BotCommand("list_orders", "Show recent customer orders"),
+            BotCommand("accept_order", "Approve a pending order"),
+            BotCommand("reject_order", "Reject an order with reason"),
+            BotCommand("confirm_payment", "Confirm a customer's payment"),
+        ]
+        for staff_id in self.notifier.staff_ids:
+            try:
+                chat_id = int(staff_id)
+                await self.app.bot.set_my_commands(staff_commands, scope=BotCommandScopeChat(chat_id=chat_id))
+                await self.app.bot.set_chat_menu_button(chat_id=chat_id, menu_button=MenuButtonCommands())
+            except ValueError:
+                logging.warning("Invalid staff chat id for commands: %s", staff_id)
+            except Exception:
+                logging.exception("Failed to set staff commands for %s", staff_id)
+
     async def _initialize_products(self):
         from models.product import Product
+        try:
+            await self.db.remove_duplicate_products()
+        except Exception:
+            logging.exception("Failed to prune duplicate products")
         seed_path = os.path.normpath(os.path.join(os.path.dirname(__file__), '..', 'data', 'seed_products.json'))
         if os.path.exists(seed_path):
             import json
@@ -96,14 +141,23 @@ class CopyHouseBot:
                 with open(seed_path, 'r', encoding='utf-8') as f:
                     items = json.load(f)
                 for item in items:
-                    p = Product(item.get('id', None), item['name'], item['price'], item.get('stock', 0))
-                    await self.orders.add_product(p)
+                    name = item.get('name')
+                    price = float(item.get('price', 0))
+                    stock = int(item.get('stock', 0) or 0)
+                    if not name:
+                        continue
+                    p = Product(item.get('id', None), name, price, stock)
+                    await self.orders.ensure_seed_product(p)
             except Exception:
                 logging.exception("Failed to load seed products %s", seed_path)
         else:
             products = [Product(1, "Notebook A4", 15.0, 50), Product(2, "Pen Blue", 5.0, 100)]
             for product in products:
-                await self.orders.add_product(product)
+                await self.orders.ensure_seed_product(product)
+        try:
+            await self.orders.list_products()
+        except Exception:
+            logging.exception("Failed to refresh product cache")
 
     async def _initialize_services(self):
         seed_path = os.path.normpath(os.path.join(os.path.dirname(__file__), '..', 'data', 'seed_services.json'))
@@ -130,9 +184,24 @@ class CopyHouseBot:
         return InlineKeyboardMarkup([[InlineKeyboardButton("🚚 Delivery", callback_data="ful:delivery")], [InlineKeyboardButton("🏬 Pickup (walk-in)", callback_data="ful:pickup")]])
 
     async def _product_keyboard(self) -> InlineKeyboardMarkup:
+        try:
+            await self.db.remove_duplicate_products()
+        except Exception:
+            logging.exception("Failed to clean duplicate products before listing")
+
         products = await self.orders.list_products()
         buttons = []
+        seen_names = {}
         for product in products:
+            name_key = (product.name or "").strip().lower()
+            if not name_key:
+                continue
+            if name_key in seen_names:
+                continue
+            seen_names[name_key] = product.id
+            if product.id is None:
+                logging.warning("Skipping product without id: %s", product.name)
+                continue
             status = "✅" if product.stock > 0 else "⛔"
             price_text = f"${product.price}"
             stock_text = f"({product.stock} left)"
@@ -141,6 +210,12 @@ class CopyHouseBot:
             buttons.append([InlineKeyboardButton(button_text, callback_data=callback_data)])
         buttons.append([InlineKeyboardButton("🔙 Back to Services", callback_data="back:services")])
         return InlineKeyboardMarkup(buttons)
+
+    def _product_flow_data(self, context: ContextTypes.DEFAULT_TYPE) -> dict:
+        chat_data = getattr(context, "chat_data", None)
+        if isinstance(chat_data, dict):
+            return chat_data.setdefault("_product_flow", {})
+        return context.user_data.setdefault("_product_flow", {})
 
     # ---------- Commands ----------
     async def start(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -177,11 +252,6 @@ class CopyHouseBot:
             2) Select a product and enter quantity
             3) Confirm your order
             4) Staff will process and notify you
-
-            Staff commands (restricted):
-            /set_open, /set_closed, /service_on, /service_off,
-            /accept_order, /reject_order, /confirm_payment, /list_orders,
-            /list_products, /add_stock
             """
         ).strip()
         await self._reply_text(update, help_text)
@@ -195,10 +265,32 @@ class CopyHouseBot:
         await self._reply_text(update, text)
 
     async def products(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        ud: dict = context.user_data
+        # Clear any stale selections when (re)starting the flow
+        for key in ("selected_product", "selected_product_id", "product_quantity"):
+            ud.pop(key, None)
+
+        flow = self._product_flow_data(context)
+        flow.clear()
+
         is_open = await self.orders.is_open()
         if not is_open:
-            await self._reply_text(update, "🔴 We are currently closed. Please try again when we're open.")
-            return
+            flow["queue_product_order"] = False
+            keyboard = InlineKeyboardMarkup(
+                [
+                    [InlineKeyboardButton("🕒 Queue order for when we open", callback_data="closed_products:queue")],
+                    [InlineKeyboardButton("🔔 Notify me when open", callback_data="closed_products:notify")],
+                    [InlineKeyboardButton("❌ Cancel", callback_data="closed_products:cancel")],
+                ]
+            )
+            await self._reply_text(
+                update,
+                "🔴 We are currently closed. You can queue a stationary order to be processed when we reopen or request a notification.",
+                reply_markup=keyboard,
+            )
+            return BotStates.CHOOSING_PRODUCT
+
+        flow["queue_product_order"] = False
         keyboard = await self._product_keyboard()
         text = "📚 Available Stationary Products:\n\nSelect a product to order:"
         await self._reply_text(update, text, reply_markup=keyboard)
@@ -224,7 +316,7 @@ class CopyHouseBot:
         data = getattr(query, 'data', '') or ''
         parts = data.split(":", 1)
         service_name = parts[1] if len(parts) > 1 else data
-        ud: dict = getattr(context, 'user_data', None) or {}
+        ud: dict = context.user_data
         ud["service"] = service_name
         await self._reply_text(update, f"Service: {service_name}\n\nHow would you like to receive your order?", reply_markup=self._fulfillment_keyboard())
         return BotStates.CHOOSING_FULFILLMENT
@@ -237,7 +329,7 @@ class CopyHouseBot:
         data = getattr(query, 'data', '') or ''
         parts = data.split(":", 1)
         fulfillment_type = parts[1] if len(parts) > 1 else data
-        ud: dict = getattr(context, 'user_data', None) or {}
+        ud: dict = context.user_data
         ud["fulfillment"] = fulfillment_type
         if fulfillment_type == "delivery":
             await self._reply_text(update, "Please enter your preferred delivery time (e.g., '2:30 PM today' or 'tomorrow 10 AM'):")
@@ -260,7 +352,7 @@ class CopyHouseBot:
         if msg is None:
             return BotStates.ENTERING_DELIVERY_TIME
         delivery_time = getattr(msg, 'text', '')
-        ud: dict = getattr(context, 'user_data', None) or {}
+        ud: dict = context.user_data
         ud["delivery_time"] = delivery_time
         await self._reply_text(update, "Please enter your delivery address:")
         return BotStates.ENTERING_DELIVERY_ADDRESS
@@ -270,7 +362,7 @@ class CopyHouseBot:
         if msg is None:
             return BotStates.ENTERING_DELIVERY_ADDRESS
         delivery_address = getattr(msg, 'text', '')
-        ud: dict = getattr(context, 'user_data', None) or {}
+        ud: dict = context.user_data
         ud["delivery_address"] = delivery_address
         user = getattr(update, 'effective_user', None)
         if not user:
@@ -286,6 +378,41 @@ class CopyHouseBot:
         return ConversationHandler.END
 
     # ---------- Product conversation ----------
+    async def handle_products_closed_choice(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        query = getattr(update, "callback_query", None)
+        if not query:
+            return BotStates.CHOOSING_PRODUCT
+        await query.answer()
+        data = getattr(query, "data", "") or ""
+        parts = data.split(":", 1)
+        action = parts[1] if len(parts) > 1 else parts[0]
+        flow = self._product_flow_data(context)
+
+        if action == "queue":
+            flow["queue_product_order"] = True
+            keyboard = await self._product_keyboard()
+            await self._reply_text(
+                update,
+                "🕒 Got it. We'll place your order in the queue and process it as soon as we open. Please choose a product:",
+                reply_markup=keyboard,
+            )
+            return BotStates.CHOOSING_PRODUCT
+
+        if action == "notify":
+            user = getattr(update, "effective_user", None)
+            if user:
+                self.store.open_reminder_waitlist.add(str(getattr(user, "id", "")))
+            await self._reply_text(update, "✅ We'll notify you as soon as we're open again.")
+            flow.clear()
+            return ConversationHandler.END
+
+        if action == "cancel":
+            flow.clear()
+            await self._reply_text(update, "No problem! Reach out whenever you're ready." )
+            return ConversationHandler.END
+
+        return BotStates.CHOOSING_PRODUCT
+
     async def pick_product(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         query = getattr(update, 'callback_query', None)
         if not query:
@@ -310,9 +437,9 @@ class CopyHouseBot:
         if product.stock <= 0:
             await self._reply_text(update, "❌ This product is out of stock.")
             return ConversationHandler.END
-        ud: dict = getattr(context, 'user_data', None) or {}
-        ud["selected_product"] = product
-        ud["selected_product_id"] = product_id
+        flow = self._product_flow_data(context)
+        flow["selected_product"] = product
+        flow["selected_product_id"] = product_id
         await self._reply_text(update, f"📦 {product.name}\n💰 Price: ${product.price}\n📊 Stock: {product.stock} available\n\nEnter the quantity you want to order:")
         return BotStates.CHOOSING_PRODUCT_QUANTITY
 
@@ -325,15 +452,20 @@ class CopyHouseBot:
             if quantity <= 0:
                 await self._reply_text(update, "❌ Please enter a valid quantity (greater than 0).")
                 return BotStates.CHOOSING_PRODUCT_QUANTITY
-            ud: dict = getattr(context, 'user_data', None) or {}
-            product = ud.get("selected_product")
-            if not product:
+            flow = self._product_flow_data(context)
+            product_id = flow.get("selected_product_id")
+            if not product_id:
                 await self._reply_text(update, "❌ No product selected. Please choose a product first.")
                 return BotStates.CHOOSING_PRODUCT
+            product = await self.db.get_product(int(product_id))
+            if not product:
+                await self._reply_text(update, "❌ Product not found anymore. Please choose a product again.")
+                return BotStates.CHOOSING_PRODUCT
+            flow["selected_product"] = product
             if quantity > product.stock:
                 await self._reply_text(update, f"❌ Only {product.stock} items available. Please enter a smaller quantity.")
                 return BotStates.CHOOSING_PRODUCT_QUANTITY
-            ud["product_quantity"] = quantity
+            flow["product_quantity"] = quantity
             total_price = product.price * quantity
             await self._reply_text(
                 update,
@@ -353,23 +485,72 @@ class CopyHouseBot:
         if query.data == "cancel:product":
             await self._reply_text(update, "❌ Order cancelled.")
             return ConversationHandler.END
-        ud: dict = getattr(context, 'user_data', None) or {}
-        product = ud.get("selected_product")
-        quantity = ud.get("product_quantity")
-        if not product or quantity is None:
+        flow = self._product_flow_data(context)
+        product_id = flow.get("selected_product_id")
+        quantity = flow.get("product_quantity")
+        if product_id is None or quantity is None:
             await self._reply_text(update, "❌ Product selection or quantity missing. Please start again with /products")
+            return ConversationHandler.END
+        product = await self.db.get_product(int(product_id))
+        if not product:
+            await self._reply_text(update, "❌ Product not found anymore. Please start again with /products")
             return ConversationHandler.END
         user = getattr(update, 'effective_user', None)
         if not user:
             await self._reply_text(update, "❌ Unable to identify user.")
             return ConversationHandler.END
-        order = await self.orders.create_product_order(user_id=str(getattr(user, 'id', '')), product_id=product.id, qty=quantity)
+        queued_flag = bool(flow.get("queue_product_order"))
+        if queued_flag:
+            # Store might have opened since the user queued the order
+            is_open_now = await self.orders.is_open()
+            if is_open_now:
+                queued_flag = False
+        order = await self.orders.create_product_order(
+            user_id=str(getattr(user, 'id', '')),
+            product_id=product.id,
+            qty=quantity,
+            username=getattr(user, 'username', None),
+            queued_when_closed=queued_flag,
+        )
         if not order:
             await self._reply_text(update, "❌ Failed to create order. Product may be out of stock.")
             return ConversationHandler.END
         total_price = product.price * quantity
-        await self._reply_text(update, f"✅ Product Order #{order.id} created!\n\nProduct: {product.name}\nQuantity: {quantity}\nTotal: ${total_price}\nStatus: {order.status.name}\n\nStaff will review and accept your order shortly.")
-        await self.notifier.notify_staff(context, f"🆕 New product order #{order.id}\nProduct: {product.name}\nQuantity: {quantity}\nTotal: ${total_price}\nUser: @{getattr(user, 'username', user.id)}")
+        if flow is not None:
+            flow.clear()
+        # Backward compatibility cleanup for any legacy keys in user_data
+        ud = context.user_data
+        ud.pop("selected_product", None)
+        ud.pop("selected_product_id", None)
+        ud.pop("product_quantity", None)
+        ud.pop("queue_product_order", None)
+
+        status_note = (
+            "🕒 We're closed right now so your order is queued. We'll message you first thing when we open."
+            if order.status == OrderStatus.QUEUED_UNTIL_OPEN
+            else "👥 Our staff has been notified and will confirm shortly."
+        )
+        await self._reply_text(
+            update,
+            (
+                f"✅ Product Order #{order.id} created!\n\n"
+                f"Product: {product.name}\nQuantity: {quantity}\nTotal: ${total_price}\nStatus: {order.status.name}\n\n{status_note}"
+            ),
+        )
+
+        staff_note = (
+            "⏳ Order queued until store reopens." if order.status == OrderStatus.QUEUED_UNTIL_OPEN else ""
+        )
+        username = getattr(user, 'username', None)
+        user_ref = f"@{username}" if username else f"ID: {getattr(user, 'id', 'unknown')}"
+        staff_message = (
+            f"🆕 New product order #{order.id}\n"
+            f"Product: {product.name}\nQuantity: {quantity}\nTotal: ${total_price}\n"
+            f"User: {user_ref}"
+        )
+        if staff_note:
+            staff_message += f"\n{staff_note}"
+        await self.notifier.notify_staff(context, staff_message)
         return ConversationHandler.END
 
     async def closed_flow_buttons(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -577,7 +758,6 @@ class CopyHouseBot:
         app.add_handler(CommandHandler("start", self.start))
         app.add_handler(CommandHandler("help", self.help))
         app.add_handler(CommandHandler("status", self.status))
-        app.add_handler(CommandHandler("products", self.products))
 
         # Conversation for service ordering
         service_conv = ConversationHandler(
@@ -597,7 +777,10 @@ class CopyHouseBot:
         product_conv = ConversationHandler(
             entry_points=[CommandHandler("products", self.products)],
             states={
-                BotStates.CHOOSING_PRODUCT: [CallbackQueryHandler(self.pick_product, pattern=r"^(prod:|back:)")],
+                BotStates.CHOOSING_PRODUCT: [
+                    CallbackQueryHandler(self.handle_products_closed_choice, pattern=r"^closed_products:"),
+                    CallbackQueryHandler(self.pick_product, pattern=r"^(prod:|back:)"),
+                ],
                 BotStates.CHOOSING_PRODUCT_QUANTITY: [MessageHandler(filters.TEXT & ~filters.COMMAND, self.product_quantity_entered)],
                 BotStates.CONFIRMING_PRODUCT_ORDER: [CallbackQueryHandler(self.confirm_product_order, pattern=r"^(confirm|cancel):product")],
             },
@@ -625,12 +808,45 @@ class CopyHouseBot:
         app.add_handler(MessageHandler(filters.PHOTO, self.on_photo))
 
     async def run(self):
-        """Run the bot"""
-        # Don't initialize here since it's already done
-        res = self.app.run_polling(allowed_updates=Update.ALL_TYPES)
-        import asyncio as _asyncio
-        if _asyncio.iscoroutine(res):
-            await res
+        """Run the bot inside an existing asyncio event loop."""
+        if not self.app.updater:
+            raise RuntimeError("Application is missing an Updater; polling cannot be started.")
+
+        # Prepare a shutdown event so other parts of the program can request a graceful exit.
+        self._shutdown_event = asyncio.Event()
+
+        try:
+            await self.app.initialize()
+            if self.app.post_init:
+                await self.app.post_init(self.app)
+
+            await self._configure_command_menu()
+
+            await self.app.updater.start_polling(allowed_updates=Update.ALL_TYPES)
+            await self.app.start()
+
+            try:
+                await self._shutdown_event.wait()
+            except asyncio.CancelledError:
+                # Propagate cancellation so asyncio.run can surface KeyboardInterrupt cleanly.
+                raise
+        finally:
+            try:
+                if self.app.updater and self.app.updater.running:
+                    await self.app.updater.stop()
+            finally:
+                if self.app.running:
+                    await self.app.stop()
+                if self.app.post_stop:
+                    await self.app.post_stop(self.app)
+                await self.app.shutdown()
+                if self.app.post_shutdown:
+                    await self.app.post_shutdown(self.app)
+
+    def request_stop(self) -> None:
+        """Signal the running bot loop to shut down."""
+        if self._shutdown_event and not self._shutdown_event.is_set():
+            self._shutdown_event.set()
 
 # --------------- Entrypoint ---------------
 async def main():

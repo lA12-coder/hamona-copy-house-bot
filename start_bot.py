@@ -11,23 +11,11 @@ import logging
 from dotenv import load_dotenv
 from telegram import Update
 
-# Load environment variables
-load_dotenv()
-
-# Configure logging with UTF-8 encoding
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-    handlers=[
-        logging.FileHandler('bot.log', encoding='utf-8'),
-        logging.StreamHandler(sys.stdout)
-    ]
-)
-
 logger = logging.getLogger(__name__)
 
 async def main():
     """Main function to start the bot"""
+    bot = None
     try:
         # Check if required environment variables are set
         token = os.getenv("TELEGRAM_BOT_TOKEN")
@@ -59,8 +47,12 @@ async def main():
         await bot.run()
         
     except KeyboardInterrupt:
+        if bot:
+            bot.request_stop()
         logger.info("Bot stopped by user")
     except Exception as e:
+        if bot:
+            bot.request_stop()
         logger.error(f"Error starting bot: {e}")
         raise
 

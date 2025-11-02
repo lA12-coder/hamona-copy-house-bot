@@ -34,6 +34,26 @@ class OrderManager:
         await self.db.create_product(product)
         self.products[product.id] = product
 
+    async def ensure_seed_product(self, product: Product) -> Product:
+        """Insert seed products without duplicating existing rows."""
+        existing = await self.db.get_product_by_name(product.name)
+        if existing:
+            # Preserve live stock counts when available, but refresh price metadata.
+            desired_stock = existing.stock if existing.stock and existing.stock > 0 else product.stock
+            stock_update = desired_stock if desired_stock != existing.stock else None
+            await self.db.update_product_fields(existing.id, price=product.price, stock=stock_update)
+            refreshed = await self.db.get_product(existing.id)
+            final_product = refreshed or existing
+            self.products[final_product.id] = final_product
+            product.id = final_product.id
+            product.price = final_product.price
+            product.stock = final_product.stock
+            return final_product
+
+        created = await self.db.create_product(product)
+        self.products[created.id] = created
+        return created
+
     async def list_products(self):
         products = await self.db.list_products()
         # Update local cache
@@ -41,30 +61,46 @@ class OrderManager:
             self.products[product.id] = product
         return products
 
-    async def create_product_order(self, user_id, product_id, qty):
-        # Use a transactional helper in DatabaseManager when available
-        if hasattr(self.db, 'create_product_order_transaction'):
-            return await self.db.create_product_order_transaction(user_id=str(user_id), product_id=product_id, qty=qty)
+    async def create_product_order(
+        self,
+        *,
+        user_id,
+        product_id: int,
+        qty: int,
+        username: Optional[str] = None,
+        queued_when_closed: bool = False,
+    ) -> Optional[Order]:
+        status = OrderStatus.QUEUED_UNTIL_OPEN if queued_when_closed else OrderStatus.NEW
 
-        # Fallback to previous non-transactional behavior
+        if hasattr(self.db, 'create_product_order_transaction'):
+            order = await self.db.create_product_order_transaction(
+                user_id=str(user_id),
+                product_id=product_id,
+                qty=qty,
+                status=status,
+                username=username,
+            )
+            if order:
+                return order
+            return None
+
         product = await self.db.get_product(product_id)
         if not product or product.stock < qty:
-            return None  # not enough stock
+            return None
 
-        # Update stock
         new_stock = product.stock - qty
         await self.db.update_product_stock(product_id, new_stock)
         product.stock = new_stock
-        
-        # Create order
+        self.products[product_id] = product
+
         order_data = {
-            'user_id': user_id,
+            'user_id': str(user_id),
+            'username': username,
             'product_items': [(product_id, qty)],
-            'status': OrderStatus.NEW.name
+            'status': status.name,
         }
-        
-        order = await self.db.create_order(order_data)
-        return order
+
+        return await self.db.create_order(order_data)
     
     # delete products (safe)
     async def delete_product(self, product_name: str) -> bool:

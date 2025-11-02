@@ -275,6 +275,97 @@ class DatabaseManager:
             )
             for row in rows
         ]
+
+    async def get_product_by_name(self, name: str) -> Optional[Product]:
+        """Fetch a single product by case-insensitive name match."""
+        db = self._conn or await aiosqlite.connect(self.db_path)
+        db.row_factory = aiosqlite.Row
+
+        cursor = await db.execute(
+            '''
+            SELECT * FROM products
+            WHERE LOWER(name) = LOWER(?)
+            ORDER BY id
+            LIMIT 1
+            ''',
+            (name,),
+        )
+
+        row = await cursor.fetchone()
+        if not row:
+            return None
+
+        return Product(
+            id=row['id'],
+            name=row['name'],
+            price=row['price'],
+            stock=row['stock'],
+        )
+
+    async def update_product_fields(self, product_id: int, *, price: Optional[float] = None, stock: Optional[int] = None) -> bool:
+        """Update selected product fields while refreshing the timestamp."""
+        updates: List[str] = []
+        params: List[Any] = []
+
+        if price is not None:
+            updates.append("price = ?")
+            params.append(price)
+        if stock is not None:
+            updates.append("stock = ?")
+            params.append(stock)
+
+        if not updates:
+            return False
+
+        updates.append("updated_at = CURRENT_TIMESTAMP")
+        sql = f"UPDATE products SET {', '.join(updates)} WHERE id = ?"
+        params.append(product_id)
+
+        db = self._conn or await aiosqlite.connect(self.db_path)
+        cursor = await db.execute(sql, params)
+
+        if self._conn:
+            await self._conn.commit()
+        else:
+            await db.commit()
+
+        return cursor.rowcount > 0
+
+    async def remove_duplicate_products(self) -> int:
+        """Remove duplicate product entries keeping the earliest record per name."""
+        db = self._conn or await aiosqlite.connect(self.db_path)
+        db.row_factory = aiosqlite.Row
+
+        cursor = await db.execute(
+            '''
+            SELECT id, name
+            FROM products
+            ORDER BY LOWER(name), id
+            '''
+        )
+
+        rows = await cursor.fetchall()
+        seen = {}
+        duplicates: List[int] = []
+        for row in rows:
+            key = (row['name'] or '').strip().lower()
+            if key in seen:
+                duplicates.append(row['id'])
+            else:
+                seen[key] = row['id']
+
+        if not duplicates:
+            return 0
+
+        placeholders = ','.join('?' for _ in duplicates)
+        await db.execute(f"DELETE FROM products WHERE id IN ({placeholders})", duplicates)
+
+        if self._conn:
+            await self._conn.commit()
+        else:
+            await db.commit()
+
+        return len(duplicates)
     
     async def update_product_stock(self, product_id: int, new_stock: int) -> bool:
         """Update product stock"""
@@ -436,53 +527,85 @@ class DatabaseManager:
 
         return cursor.rowcount > 0
 
-    async def create_product_order_transaction(self, user_id: str, product_id: int, qty: int):
+    async def create_product_order_transaction(
+        self,
+        *,
+        user_id: str,
+        product_id: int,
+        qty: int,
+        status: OrderStatus,
+        username: Optional[str] = None,
+    ):
         """Atomically update stock and create a product order to avoid races."""
         if not self._conn:
-            # Fallback to simple path if persistent connection not available
-            return await self._create_product_order_simple(user_id, product_id, qty)
+            return await self._create_product_order_simple(
+                user_id=user_id,
+                product_id=product_id,
+                qty=qty,
+                status=status,
+                username=username,
+            )
 
         db = self._conn
-        # Start transaction
-        await db.execute('BEGIN')
+        try:
+            await db.execute('BEGIN IMMEDIATE')
 
-        # Fetch product
-        cursor = await db.execute('SELECT * FROM products WHERE id = ? FOR UPDATE', (product_id,))
-        row = await cursor.fetchone()
-        if not row:
-            await db.execute('ROLLBACK')
+            cursor = await db.execute('SELECT id, price, stock FROM products WHERE id = ?', (product_id,))
+            row = await cursor.fetchone()
+            if not row:
+                await db.rollback()
+                return None
+
+            price = row['price']
+            stock = row['stock']
+            if stock < qty:
+                await db.rollback()
+                return None
+
+            new_stock = stock - qty
+            await db.execute(
+                'UPDATE products SET stock = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
+                (new_stock, product_id),
+            )
+
+            cursor = await db.execute(
+                '''
+                INSERT INTO orders (user_id, username, status)
+                VALUES (?, ?, ?)
+                ''',
+                (user_id, username, status.name),
+            )
+            order_id = cursor.lastrowid
+
+            await db.execute(
+                '''
+                INSERT INTO order_items (order_id, product_id, quantity, price_per_unit)
+                VALUES (?, ?, ?, ?)
+                ''',
+                (order_id, product_id, qty, price),
+            )
+
+            await db.commit()
+        except Exception:
+            if db:
+                await db.rollback()
+            logging.exception("Failed to create product order transaction")
             return None
 
-        price = row['price']
-        stock = row['stock']
-        if stock < qty:
-            await db.execute('ROLLBACK')
-            return None
-
-        new_stock = stock - qty
-        await db.execute('UPDATE products SET stock = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?', (new_stock, product_id))
-
-        # Create order
-        cursor = await db.execute('''
-            INSERT INTO orders (user_id, status)
-            VALUES (?, ?)
-        ''', (user_id, OrderStatus.NEW.name))
-        order_id = cursor.lastrowid
-
-        # Insert order item
-        await db.execute('''
-            INSERT INTO order_items (order_id, product_id, quantity, price_per_unit)
-            VALUES (?, ?, ?, ?)
-        ''', (order_id, product_id, qty, price))
-
-        await db.commit()
         if order_id is None:
             return None
         return await self.get_order(order_id)
 
-    async def _create_product_order_simple(self, user_id: str, product_id: int, qty: int):
+    async def _create_product_order_simple(
+        self,
+        *,
+        user_id: str,
+        product_id: int,
+        qty: int,
+        status: OrderStatus,
+        username: Optional[str] = None,
+    ):
         """Fallback non-transactional product order creation used when no persistent conn."""
-        # replicate old behavior
         product = await self.get_product(product_id)
         if not product or product.stock < qty:
             return None
@@ -492,8 +615,9 @@ class DatabaseManager:
 
         order_data = {
             'user_id': user_id,
+            'username': username,
             'product_items': [(product_id, qty)],
-            'status': OrderStatus.NEW.name
+            'status': status.name,
         }
 
         return await self.create_order(order_data)
